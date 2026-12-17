@@ -1,11 +1,62 @@
 import Foundation
 import UIKit
 import WebKit
+import Security
 
 // Only the bundled UI may use this fixed HTTPS endpoint.
 final class AdminBridge: NSObject, WKScriptMessageHandlerWithReply, URLSessionTaskDelegate {
     private let endpoint = URL(string: "https://script.google.com/macros/s/AKfycbzb6ZsHhlwHcHkm0kYsk8nOFmYj_X3BOLkUYOpAkLRkw56iatNY38M7urLqguR9yCnD/exec")!
     private let allowed: Set<String> = ["adminLogin", "adminLogout", "adminVerify", "getDevices", "getLogs", "approveRequest", "generateKey", "rejectRequest", "blockDevice", "unblockDevice", "extendLicense", "revokeLicense", "resetDevice", "changeAdminKey", "ping"]
+
+    private let sessionService = "com.hitv.admin.session.v1"
+    private let sessionAccount = "admin-token"
+
+    private func sessionQuery() -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: sessionService,
+         kSecAttrAccount as String: sessionAccount]
+    }
+
+    private func handleStoredSession(_ action: String, payload: [String: Any], reply: (Any?, String?) -> Void) {
+        let query = sessionQuery()
+        switch action {
+        case "nativeSessionRead":
+            var read = query
+            read[kSecReturnData as String] = true
+            read[kSecMatchLimit as String] = kSecMatchLimitOne
+            var result: CFTypeRef?
+            let status = SecItemCopyMatching(read as CFDictionary, &result)
+            if status == errSecItemNotFound { reply("{\"ok\":true,\"value\":\"\"}", nil); return }
+            guard status == errSecSuccess, let data = result as? Data,
+                  let token = String(data: data, encoding: .utf8),
+                  token.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
+                reply(nil, "Không đọc được phiên đăng nhập trong Keychain."); return
+            }
+            // Token validated above: only lowercase hex, safe in this JSON string.
+            reply("{\"ok\":true,\"value\":\"\(token)\"}", nil)
+        case "nativeSessionSave":
+            guard let token = payload["value"] as? String,
+                  token.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
+                reply(nil, "Token không hợp lệ."); return
+            }
+            let data = Data(token.utf8)
+            let changes: [String: Any] = [kSecValueData as String: data]
+            var status = SecItemUpdate(query as CFDictionary, changes as CFDictionary)
+            if status == errSecItemNotFound {
+                var add = query
+                add[kSecValueData as String] = data
+                add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+                status = SecItemAdd(add as CFDictionary, nil)
+            }
+            if status == errSecSuccess { reply("{\"ok\":true}", nil) }
+            else { reply(nil, "Không lưu được phiên đăng nhập trong Keychain.") }
+        case "nativeSessionClear":
+            let status = SecItemDelete(query as CFDictionary)
+            if status == errSecSuccess || status == errSecItemNotFound { reply("{\"ok\":true}", nil) }
+            else { reply(nil, "Không xóa được phiên đăng nhập trong Keychain.") }
+        default: reply(nil, "Hành động không hợp lệ.")
+        }
+    }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
         guard message.frameInfo.isMainFrame,
@@ -16,6 +67,10 @@ final class AdminBridge: NSObject, WKScriptMessageHandlerWithReply, URLSessionTa
               let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let action = payload["action"] as? String else {
             replyHandler(nil, "Yêu cầu nội bộ không hợp lệ."); return
+        }
+        if ["nativeSessionRead", "nativeSessionSave", "nativeSessionClear"].contains(action) {
+            handleStoredSession(action, payload: payload, reply: replyHandler)
+            return
         }
         if action == "nativeCopy" {
             guard let text = payload["text"] as? String, !text.isEmpty, text.count <= 512 else { replyHandler(nil, "Không có KEY để sao chép."); return }
